@@ -1,6 +1,9 @@
 /// <reference path="../fixtures/basic/.nuxt/nuxt.d.ts" />
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createSSRApp, mergeProps, renderSlot, withCtx } from 'vue'
+import type { ComponentInternalInstance } from 'vue'
+import { renderToString, ssrRenderAttrs, ssrRenderComponent, ssrRenderSlot } from 'vue/server-renderer'
 
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import type { VueWrapper } from '@vue/test-utils'
@@ -676,5 +679,188 @@ describe('useLayout', () => {
       setup: () => () => h('div', useLayout().value as string),
     }))
     expect(wrapper.text()).toBe('default')
+  })
+})
+
+describe('NuxtLayout SSR scopeId (#32533)', () => {
+  const addedLayouts = ['scope-single', 'scope-inherit-false', 'scope-fragment']
+  let seenAttrs: Record<string, unknown>[] = []
+
+  beforeAll(() => {
+    layouts['scope-single'] = defineComponent({
+      name: 'ScopeSingleLayout',
+      setup (_props, ctx) {
+        seenAttrs.push({ ...ctx.attrs })
+        return undefined
+      },
+      ssrRender (_ctx: unknown, push: (html: string) => void, parent: ComponentInternalInstance, attrs: Record<string, unknown>) {
+        push(`<div${ssrRenderAttrs(mergeProps({ class: 'scoped-layout' }, attrs))}>`)
+        ssrRenderSlot(_ctx.$slots, 'default', {}, null, push, parent)
+        push('</div>')
+      },
+      render () {
+        return h('div', { class: 'scoped-layout' }, [renderSlot(this.$slots, 'default')])
+      },
+    })
+
+    layouts['scope-inherit-false'] = defineComponent({
+      name: 'ScopeInheritFalseLayout',
+      inheritAttrs: false,
+      setup (_props, ctx) {
+        seenAttrs.push({ ...ctx.attrs })
+        return undefined
+      },
+      ssrRender (_ctx: unknown, push: (html: string) => void, parent: ComponentInternalInstance, attrs: Record<string, unknown>) {
+        push(`<div${ssrRenderAttrs(mergeProps({ class: 'scoped-layout' }, attrs))}>`)
+        ssrRenderSlot(_ctx.$slots, 'default', {}, null, push, parent)
+        push('</div>')
+      },
+      render () {
+        return h('div', { class: 'scoped-layout' }, [renderSlot(this.$slots, 'default')])
+      },
+    })
+
+    layouts['scope-fragment'] = defineComponent({
+      name: 'ScopeFragmentLayout',
+      ssrRender (_ctx: unknown, push: (html: string) => void, parent: ComponentInternalInstance) {
+        push('<!--[--><div class="l1">')
+        ssrRenderSlot(_ctx.$slots, 'default', {}, null, push, parent)
+        push('</div><div class="l2">sibling</div><!--]-->')
+      },
+      render () {
+        return [
+          h('div', { class: 'l1' }, [renderSlot(this.$slots, 'default')]),
+          h('div', { class: 'l2' }, 'sibling'),
+        ]
+      },
+    })
+  })
+
+  beforeEach(() => {
+    seenAttrs = []
+  })
+
+  afterAll(() => {
+    for (const name of addedLayouts) {
+      delete layouts[name]
+    }
+  })
+
+  const Wrapper = defineComponent({
+    name: 'ScopedWrapper',
+    __scopeId: 'data-v-wrap',
+    ssrRender (_ctx: unknown, push: (html: string) => void, parent: ComponentInternalInstance, attrs: Record<string, unknown>) {
+      push(`<div${ssrRenderAttrs(mergeProps({ class: 'wrap' }, attrs))}>`)
+      ssrRenderSlot(_ctx.$slots, 'default', {}, null, push, parent, 'data-v-wrap-s')
+      push('</div>')
+    },
+    render () {
+      return h('div', { class: 'wrap' }, [renderSlot(this.$slots, 'default')])
+    },
+  })
+
+  async function renderScoped (shape: 'single' | 'fragment' | 'slotted', layoutName: string | false = 'scope-single') {
+    const warnings: string[] = []
+    const App = defineComponent({
+      name: 'ScopedApp',
+      __scopeId: 'data-v-app',
+      ssrRender (_ctx: unknown, push: (html: string) => void, parent: ComponentInternalInstance, attrs: Record<string, unknown>) {
+        const defaultSlot = withCtx((_slotProps: unknown, slotPush?: (html: string) => void, _parent?: ComponentInternalInstance, scopeId?: string) => {
+          if (slotPush) {
+            slotPush(`<p${scopeId ?? ''}>page</p>`)
+          } else {
+            return [h('p', 'page')]
+          }
+        })
+        if (shape === 'single') {
+          push(ssrRenderComponent(NuxtLayout, mergeProps(attrs, { name: layoutName }), { default: defaultSlot }, parent))
+        } else if (shape === 'fragment') {
+          push('<!--[--><span class="ann"></span>')
+          push(ssrRenderComponent(NuxtLayout, { name: layoutName }, { default: defaultSlot }, parent))
+          push('<!--]-->')
+        } else {
+          push(ssrRenderComponent(Wrapper, attrs, {
+            default: withCtx((_slotProps: unknown, slotPush?: (html: string) => void, slotParent?: ComponentInternalInstance, scopeId?: string) => {
+              if (slotPush) {
+                slotPush(ssrRenderComponent(NuxtLayout, { name: layoutName }, { default: defaultSlot }, slotParent, scopeId))
+              } else {
+                return [h(NuxtLayout, { name: layoutName }, { default: defaultSlot })]
+              }
+            }),
+          }, parent))
+        }
+      },
+      render () {
+        const layoutNode = h(NuxtLayout, { name: layoutName }, { default: () => [h('p', 'page')] })
+        if (shape === 'single') { return layoutNode }
+        if (shape === 'fragment') { return [h('span', { class: 'ann' }), layoutNode] }
+        return h(Wrapper, null, { default: () => [layoutNode] })
+      },
+    })
+
+    const nuxtApp = useNuxtApp()
+    const app = createSSRApp(App)
+    // Mounting outside NuxtRoot omits PageRouteSymbol, so ignore that unrelated warning.
+    app.config.warnHandler = (msg) => {
+      if (msg !== 'injection "Symbol(route)" not found.') {
+        warnings.push(msg)
+      }
+    }
+    Object.assign(app._context.provides, nuxtApp.vueApp._context.provides)
+    const html = await nuxtApp.runWithContext(() => renderToString(app))
+    return { html, warnings, App }
+  }
+
+  it.each(['single', 'fragment', 'slotted'] as const)('forwards parent scopeId onto the layout root during SSR for %s app shape', async (shape) => {
+    const { html, warnings, App } = await renderScoped(shape, 'scope-single')
+    const root = document.createElement('div')
+    root.innerHTML = html
+
+    const layoutEl = root.querySelector('.scoped-layout')
+    expect(layoutEl?.hasAttribute('data-v-app')).toBe(true)
+    if (shape === 'slotted') {
+      expect(layoutEl?.hasAttribute('data-v-wrap-s')).toBe(true)
+      expect(layoutEl?.hasAttribute('data-v-wrap')).toBe(false)
+    }
+    expect(seenAttrs).toEqual([{}])
+    expect(warnings).toEqual([])
+
+    // Verify client hydration preserves the SSR scopeId attribute without warnings.
+    const nuxtApp = useNuxtApp()
+    const clientWarnings: string[] = []
+    const clientApp = createSSRApp(App)
+    clientApp.config.warnHandler = (msg) => {
+      if (msg !== 'injection "Symbol(route)" not found.') {
+        clientWarnings.push(msg)
+      }
+    }
+    Object.assign(clientApp._context.provides, nuxtApp.vueApp._context.provides)
+    document.body.appendChild(root)
+    nuxtApp.runWithContext(() => clientApp.mount(root))
+    await flushPromises()
+    expect(root.querySelector('.scoped-layout')?.hasAttribute('data-v-app')).toBe(true)
+    expect(clientWarnings).toEqual([])
+    clientApp.unmount()
+    root.remove()
+  })
+
+  it('forwards parent scopeId when the layout has inheritAttrs: false without polluting attrs', async () => {
+    const { html, warnings } = await renderScoped('single', 'scope-inherit-false')
+    const root = document.createElement('div')
+    root.innerHTML = html
+    expect(root.querySelector('.scoped-layout')?.hasAttribute('data-v-app')).toBe(true)
+    expect(seenAttrs).toEqual([{}])
+    expect(warnings).toEqual([])
+  })
+
+  it('does not warn about extraneous attributes on fragment layouts', async () => {
+    const { warnings } = await renderScoped('single', 'scope-fragment')
+    expect(warnings).toEqual([])
+  })
+
+  it('keeps slot content scoped when layout name is false', async () => {
+    const { html, warnings } = await renderScoped('single', false)
+    expect(html).toContain('<p data-v-app>page</p>')
+    expect(warnings).toEqual([])
   })
 })

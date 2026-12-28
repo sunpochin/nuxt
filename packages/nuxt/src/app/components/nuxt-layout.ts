@@ -1,5 +1,5 @@
 import type { AllowedComponentProps, DefineComponent, ExtractPublicPropTypes, MaybeRef, PropType, VNode, VNodeProps } from 'vue'
-import { Suspense, computed, defineComponent, h, inject, mergeProps, nextTick, onBeforeUnmount, onMounted, provide, shallowReactive, shallowRef, unref } from 'vue'
+import { Suspense, computed, defineComponent, getCurrentInstance, h, inject, mergeProps, nextTick, onBeforeUnmount, onMounted, provide, shallowReactive, shallowRef, unref } from 'vue'
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
 
 import type { NuxtLayouts, PageMeta } from '../../pages/runtime/composables'
@@ -92,6 +92,7 @@ export default defineComponent({
 
     const resolveRouteLayout = (routeToCheck: RouteLocationNormalizedLoaded) => resolveLayoutName(routeToCheck, props.name)
 
+    const instance = getCurrentInstance()
     const layoutRef = shallowRef()
     context.expose({ layoutRef })
 
@@ -145,19 +146,26 @@ export default defineComponent({
           },
         },
         {
-          default: () => h(
-            LayoutProvider,
-            {
-              layoutProps: mergeProps(context.attrs, route.meta.layoutProps ?? {}, { ref: layoutRef }),
-              key: layout.value || undefined,
-              name: layout.value,
-              shouldProvide: !props.name,
-              resolveRouteLayout,
-              isRenderingNewLayout: (name?: string | boolean) => {
-                return (name !== previouslyRenderedLayout && name === layout.value)
-              },
-              hasTransition,
-            }, context.slots),
+          default: () => {
+            const vnode = h(
+              LayoutProvider,
+              {
+                layoutProps: mergeProps(context.attrs, route.meta.layoutProps ?? {}, { ref: layoutRef }),
+                key: layout.value || undefined,
+                name: layout.value,
+                shouldProvide: !props.name,
+                resolveRouteLayout,
+                isRenderingNewLayout: (name?: string | boolean) => {
+                  return (name !== previouslyRenderedLayout && name === layout.value)
+                },
+                hasTransition,
+              }, context.slots)
+            if (instance?.vnode.scopeId) {
+              // Forward scopeId across Suspense so SSR renders it on the initial layout root for scoped transitions.
+              vnode.scopeId = instance.vnode.scopeId
+            }
+            return vnode
+          },
         }),
       }).default()
     }
